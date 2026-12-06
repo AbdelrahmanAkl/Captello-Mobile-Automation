@@ -1,0 +1,71 @@
+plugins {
+    id 'java'
+    id 'io.qameta.allure' version '2.12.0'
+}
+
+group = 'org.example'
+version = '1.0-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+
+    implementation 'io.appium:java-client:9.4.0'
+
+    implementation 'org.testng:testng:7.10.2'
+
+    implementation 'io.github.cdimascio:java-dotenv:5.2.2'
+
+    implementation 'com.github.javafaker:javafaker:1.0.2'
+
+    implementation 'io.rest-assured:rest-assured:5.5.0'
+    implementation 'org.json:json:20240303'
+
+    implementation 'io.qameta.allure:allure-testng:2.27.0'
+
+    implementation 'org.apache.logging.log4j:log4j-api:2.24.3'
+    implementation 'org.apache.logging.log4j:log4j-core:2.24.3'
+}
+
+test {
+    useTestNG() {
+
+        suites project.findProperty('suiteXml') ?: 'src/test/run_tests.xml'
+    }
+
+    ['platform', 'appiumUrl', 'appiumAutostart', 'deviceName', 'udid', 'appPath',
+     'retryCount', 'recordVideo'].each { key ->
+        systemProperty key, System.getProperty(key, '')
+    }
+
+    testLogging {
+        events "FAILED"
+        exceptionFormat = 'full'
+    }
+    def testNumber = 0
+    beforeTest { descriptor ->
+        testNumber++
+        logger.lifecycle("[${testNumber}] IN PROGRESS  ${descriptor.className.tokenize('.').last()} > ${descriptor.name}")
+    }
+    afterTest { descriptor, result ->
+        def seconds = (result.endTime - result.startTime) / 1000
+        def status = [SUCCESS: 'PASSED', FAILURE: 'FAILED', SKIPPED: 'SKIPPED'][result.resultType.toString()]
+        logger.lifecycle("[${testNumber}] ${status.padRight(11)}  ${descriptor.className.tokenize('.').last()} > ${descriptor.name} (${seconds}s)")
+    }
+    afterSuite { descriptor, result ->
+        if (descriptor.parent == null) {
+            logger.lifecycle("\nResult: ${result.resultType}  |  ${result.testCount} run, ${result.successfulTestCount} passed, "
+                    + "${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+        }
+    }
+}
+
+apply from: 'gradle/dashboard.gradle'

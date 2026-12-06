@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE suite SYSTEM "https://testng.org/testng-1.0.dtd">
+<suite name="mobile-parallel" parallel="tests" thread-count="2">
+    <listeners>
+        <listener class-name="listeners.RetryTransformer"/>
+    </listeners>
+
+    <test name="android-emulator-1">
+        <parameter name="platform" value="android"/>
+        <parameter name="deviceName" value="emulator-5554"/>
+        <parameter name="systemPort" value="8200"/>
+        <parameter name="chromedriverPort" value="9515"/>
+        <classes>
+            <class name="mobile.tests.LoginTest"/>
+        </classes>
+    </test>
+
+    <test name="android-emulator-2">
+        <parameter name="platform" value="android"/>
+        <parameter name="deviceName" value="emulator-5556"/>
+        <parameter name="systemPort" value="8201"/>
+        <parameter name="chromedriverPort" value="9516"/>
+        <classes>
+            <class name="mobile.tests.LoginTest"/>
+        </classes>
+    </test>
+
+</suite>

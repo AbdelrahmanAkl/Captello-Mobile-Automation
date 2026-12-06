@@ -1,0 +1,388 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import groovy.xml.XmlSlurper
+
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+def runStartFile = layout.buildDirectory.file('test-run-start.txt')
+
+tasks.named('test') {
+    doFirst {
+        def f = runStartFile.get().asFile
+        f.parentFile.mkdirs()
+        f.text = String.valueOf(System.currentTimeMillis())
+    }
+    finalizedBy 'testDashboard'
+}
+
+tasks.register('testDashboard') {
+    group = 'verification'
+    description = 'Builds Test-Outputs/Dashboard/index.html from the last test run'
+    outputs.upToDateWhen { false }
+
+    doLast {
+        def resultsDir = file('build/test-results/test')
+        def xmlFiles = (resultsDir.listFiles() ?: [] as File[]).findAll { it.name.endsWith('.xml') }
+        if (!xmlFiles) {
+            logger.lifecycle('Test dashboard: no test results in build/test-results/test, nothing to show')
+            return
+        }
+
+        def outDir = file('Test-Outputs/Dashboard')
+        delete outDir
+        outDir.mkdirs()
+        copy { from 'gradle/dashboard/dashboard.css'; into outDir }
+
+        def esc = { s ->
+            (s == null ? '' : s.toString())
+                    .replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+        }
+        def zone = ZoneId.systemDefault()
+        def timeFmt = DateTimeFormatter.ofPattern('EEE d MMM yyyy, HH:mm')
+        def shortFmt = DateTimeFormatter.ofPattern('d MMM HH:mm')
+        def at = { ms, f -> Instant.ofEpochMilli(ms as long).atZone(zone).format(f) }
+        def duration = { s -> long sec = s as long
+            sec >= 3600 ? "${sec.intdiv(3600)}h ${(sec % 3600).intdiv(60)}m"
+                    : sec >= 60 ? "${sec.intdiv(60)}m ${sec % 60}s" : "${sec}s"
+        }
+        def humanize = { method ->
+            method.replaceAll(/([a-z0-9])([A-Z])/, '$1 $2').toLowerCase().capitalize()
+        }
+
+        // ---------- test results (JUnit XML written by Gradle) ----------
+        def slurp = { f ->
+            def parser = new XmlSlurper()
+            parser.setFeature('http://apache.org/xml/features/disallow-doctype-decl', false)
+            parser.parse(f)
+        }
+        def suites = xmlFiles.collect { slurp(it) }.sort { it.@timestamp.text() }
+        def attempts = []
+        suites.each { suite ->
+            suite.testcase.each { tc ->
+                def problem = tc.failure.size() ? tc.failure : (tc.error.size() ? tc.error : null)
+                def status = problem != null ? 'failed' : (tc.skipped.size() ? 'skipped' : 'passed')
+                attempts << [
+                        cls    : tc.@classname.text(),
+                        name   : tc.@name.text(),
+                        time   : (tc.@time.text() ?: '0') as double,
+                        status : status,
+                        message: problem != null ? problem.@message.text()
+                                : (tc.skipped.size() ? tc.skipped.@message.text() : ''),
+                        stack  : problem != null ? problem.text() : ''
+                ]
+            }
+        }
+
+        // A retried test shows up once per attempt (earlier attempts as skipped); its last attempt decides
+        def grouped = new LinkedHashMap<String, List>()
+        attempts.each { a -> (grouped[a.cls + '#' + a.name] = grouped[a.cls + '#' + a.name] ?: []) << a }
+
+        def runStart = runStartFile.get().asFile.exists() ? runStartFile.get().asFile.text.trim() as long
+                : xmlFiles.collect { it.lastModified() }.min() - (long) (attempts.sum { it.time } * 1000)
+        def runEnd = xmlFiles.collect { it.lastModified() }.max()
+
+        def shotsDir = new File(outDir, 'screenshots')
+        def rows = grouped.values().collect { List list ->
+            def last = list[-1]
+            def earlier = list.size() > 1 ? list[0..-2] : []
+            def retriedProblem = earlier.find { it.status != 'passed' && it.message }
+            def status = last.status == 'passed' && earlier.any { it.status != 'passed' } ? 'flaky' : last.status
+            def message = status == 'flaky' ? (retriedProblem?.message ?: '') : last.message
+            def stack = last.stack ?: (earlier.reverse().find { it.stack }?.stack ?: '')
+            def shot = file("screenshots/${last.name}.png")
+            def shotName = null
+            if (status != 'passed' && shot.exists() && shot.lastModified() >= runStart) {
+                shotsDir.mkdirs()
+                shotName = "screenshots/${last.name}.png"
+                java.nio.file.Files.copy(shot.toPath(), new File(outDir, shotName).toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            [cls     : last.cls.tokenize('.').last(), name: last.name, title: humanize(last.name), status: status,
+             attempts: list.size(), seconds: Math.round(list.sum { it.time } as double), message: message ?: '',
+             stack   : stack, screenshot: shotName,
+             appBug  : status == 'failed' && (message ?: '').contains('Captello bug:')]
+        }
+
+        def count = { String s -> rows.count { it.status == s } }
+        def total = rows.size()
+        def passed = count('passed'), flaky = count('flaky'), failed = count('failed'), skipped = count('skipped')
+        def passRate = total ? Math.round((passed + flaky) * 100.0 / total) : 0
+        def runSeconds = Math.max(0L, (long) ((runEnd - runStart) / 1000))
+
+        // ---------- app bugs recorded by AppBugRecorder ----------
+        def bugFmt = DateTimeFormatter.ofPattern('yyyy-MM-dd HH:mm:ss xxx')
+        def bugsDir = file('Test-Outputs/Bugs')
+        def runBugs = []
+        def bugTotals = [:]
+        (bugsDir.listFiles() ?: [] as File[]).findAll { it.name.endsWith('.log') }.each { File log ->
+            def slug = log.name - '.log'
+            def bugName = slug
+            def anySummary = new File(bugsDir, slug).listFiles()?.collect { new File(it, 'summary.txt') }?.find { it.exists() }
+            def nameLine = anySummary?.readLines('UTF-8')?.find { it.startsWith('Bug:') }
+            if (nameLine) {
+                bugName = nameLine.substring(4).trim()
+            }
+            log.eachLine('UTF-8') { String line ->
+                def parts = line.split(/ \| /)
+                if (parts.size() < 2) {
+                    return
+                }
+                OffsetDateTime when
+                try {
+                    when = OffsetDateTime.parse(parts[0].trim(), bugFmt)
+                } catch (Exception ignored) {
+                    return
+                }
+                def entry = bugTotals[bugName] = bugTotals[bugName] ?: [count: 0, first: when]
+                entry.count++
+                if (when.isBefore(entry.first)) {
+                    entry.first = when
+                }
+                if (when.toInstant().toEpochMilli() >= runStart) {
+                    def folderPath = parts.size() > 6 ? parts[6].replaceAll(/\s*\(.*$/, '').trim() : ''
+                    def folder = folderPath ? file(folderPath) : null
+                    def evidence = [:]
+                    if (folder?.isDirectory()) {
+                        def bugOut = new File(outDir, 'bugs')
+                        bugOut.mkdirs()
+                        ['screenshot.png': 'png', 'summary.txt': 'txt'].each { src, ext ->
+                            def f = new File(folder, src)
+                            if (f.exists()) {
+                                def target = "bugs/${folder.name}.${ext}"
+                                java.nio.file.Files.copy(f.toPath(), new File(outDir, target).toPath(),
+                                        java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                                evidence[ext] = target
+                            }
+                        }
+                    }
+                    runBugs << [bug    : bugName, when: when, test: parts[1], step: parts.size() > 2 ? parts[2] : '',
+                                message: parts.size() > 4 ? parts[4].replaceAll(/^"|"$/, '') : '', evidence: evidence]
+                }
+            }
+        }
+
+        // ---------- history (kept outside the published folder) ----------
+        def historyFile = file('Test-Outputs/dashboard-history.json')
+        List history = []
+        if (historyFile.exists()) {
+            try {
+                history = new JsonSlurper().parse(historyFile) as List
+            } catch (Exception ignored) {
+                history = []
+            }
+        }
+        history.removeAll { it.start == runStart }
+        history << [start : runStart, build: System.getenv('BUILD_NUMBER') ?: '', total: total, passed: passed,
+                    flaky : flaky, failed: failed, skipped: skipped, seconds: runSeconds, bugs: runBugs.size()]
+        history = history.sort { it.start as long }.takeRight(20)
+        historyFile.text = JsonOutput.prettyPrint(JsonOutput.toJson(history))
+
+        // ---------- environment ----------
+        def env = new LinkedHashMap<String, String>()
+        def envFile = file('Test-Outputs/target/allure-results/environment.properties')
+        if (envFile.exists() && envFile.lastModified() >= runStart) {
+            def props = new Properties()
+            envFile.withInputStream { props.load(it) }
+            props.stringPropertyNames().sort().each { env[it] = props.getProperty(it) }
+        }
+        def buildUrl = System.getenv('BUILD_URL')
+        [['Jenkins job', 'JOB_NAME'], ['Build', 'BUILD_NUMBER'], ['Branch', 'GIT_BRANCH'], ['Commit', 'GIT_COMMIT'],
+         ['Agent', 'NODE_NAME']].each { label, key ->
+            if (System.getenv(key)) {
+                env[label] = key == 'GIT_COMMIT' ? System.getenv(key).take(10) : System.getenv(key)
+            }
+        }
+        if (!buildUrl) {
+            env['Machine'] = InetAddress.localHost.hostName
+        }
+
+        // ---------- trend chart (inline SVG, no script: Jenkins blocks scripts in published reports) ----------
+        def chart = new StringBuilder()
+        def W = 760, H = 210, left = 36, right = 8, top = 14, bottom = 30
+        def plotW = W - left - right, plotH = H - top - bottom
+        def maxTotal = Math.max(1, history.collect { it.total as int }.max() ?: 1)
+        double slot = (plotW as double) / Math.max(history.size(), 10)
+        double barW = Math.min(slot * 0.6d, 28d)
+        def y = { v -> top + plotH - (v as double) * plotH / maxTotal }
+        def r1 = { v -> String.format(Locale.ROOT, "%.1f", v as double) }
+        chart << "<svg viewBox=\"0 0 ${W} ${H}\" role=\"img\" aria-label=\"Test results of the last ${history.size()} runs\">"
+        [0, maxTotal.intdiv(2), maxTotal].unique().each { tick ->
+            def ty = y(tick)
+            chart << "<line class=\"${tick == 0 ? 'baseline' : 'gridline'}\" x1=\"${left}\" x2=\"${W - right}\" y1=\"${r1(ty)}\" y2=\"${r1(ty)}\"/>"
+            chart << "<text class=\"tick\" x=\"${left - 8}\" y=\"${r1(ty + 4)}\" text-anchor=\"end\">${tick}</text>"
+        }
+        def roundedTop = { x, yTop, w, h, r ->
+            r = Math.min(r as double, Math.min((w as double) / 2, h as double))
+            "M${r1(x)},${r1(yTop + h)}V${r1(yTop + r)}Q${r1(x)},${r1(yTop)} ${r1(x + r)},${r1(yTop)}" +
+                    "H${r1(x + w - r)}Q${r1(x + w)},${r1(yTop)} ${r1(x + w)},${r1(yTop + r)}V${r1(yTop + h)}Z"
+        }
+        history.eachWithIndex { run, i ->
+            def cx = left + slot * i + slot / 2
+            def x = cx - barW / 2
+            def segments = [['passed', run.passed], ['flaky', run.flaky], ['failed', run.failed], ['skipped', run.skipped]]
+                    .findAll { (it[1] as int) > 0 }
+            double base = 0
+            segments.eachWithIndex { seg, j ->
+                def value = seg[1] as int
+                def yTop = y(base + value)
+                def h = y(base) - yTop
+                def gap = j > 0 ? 2 : 0
+                if (j == segments.size() - 1) {
+                    chart << "<path class=\"seg-${seg[0]}\" d=\"${roundedTop(x, yTop, barW, Math.max(1, h - gap), 4)}\"/>"
+                } else {
+                    chart << "<rect class=\"seg-${seg[0]}\" x=\"${r1(x)}\" y=\"${r1(yTop)}\" width=\"${r1(barW)}\" height=\"${r1(Math.max(1, h - gap))}\"/>"
+                }
+                base += value
+            }
+            def label = run.build ? "#${run.build}" : at(run.start as long, DateTimeFormatter.ofPattern('d MMM'))
+            def isCurrent = i == history.size() - 1
+            if (isCurrent || history.size() <= 12 || i % 2 == (history.size() - 1) % 2) {
+                chart << "<text class=\"${isCurrent ? 'current' : 'tick'}\" x=\"${r1(cx)}\" y=\"${H - 10}\" text-anchor=\"middle\">${esc(label)}</text>"
+            }
+            def tip = "${run.build ? 'Build #' + run.build + ' · ' : ''}${at(run.start as long, shortFmt)} — " +
+                    "${run.passed} passed, ${run.flaky} flaky, ${run.failed} failed, ${run.skipped} skipped · " +
+                    "${duration(run.seconds as long)}${(run.bugs as int) ? ' · ' + run.bugs + ' app bug(s)' : ''}"
+            chart << "<rect class=\"hit\" x=\"${r1(left + slot * i)}\" y=\"${top}\" width=\"${r1(slot)}\" height=\"${plotH}\"><title>${esc(tip)}</title></rect>"
+        }
+        chart << '</svg>'
+
+        // ---------- page ----------
+        def statusLabel = [passed: '✓ Passed', flaky: '↻ Passed on retry', failed: '✕ Failed', skipped: '– Skipped']
+        def html = new StringBuilder()
+        def allGood = failed == 0 && skipped == 0
+        def verdict = allGood
+                ? (flaky ? "All ${total} tests passed, ${flaky} after a retry" : "All ${total} tests passed")
+                : "${failed + skipped} of ${total} tests did not pass"
+        def heading = System.getenv('JOB_NAME') ? "${System.getenv('JOB_NAME')} #${System.getenv('BUILD_NUMBER')}" : 'Local run'
+
+        html << """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test Dashboard</title>
+<link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+<main>
+<div class="header">
+  <h1>MMP Mobile tests · ${esc(heading)}</h1>
+  <div class="meta">${esc(at(runStart, timeFmt))} · ran for ${duration(runSeconds)}</div>
+</div>
+"""
+        if (buildUrl) {
+            html << '<div class="links">'
+            [['Allure report', 'allure/'], ['Test results', 'testReport/'], ['Console output', 'console'],
+             ['Evidence files', 'artifact/']].each { label, path ->
+                html << "<a href=\"${esc(buildUrl + path)}\">${label}</a>"
+            }
+            html << '</div>\n'
+        }
+        html << "<div class=\"verdict ${allGood ? 'pass' : 'fail'}\"><span class=\"icon\">${allGood ? '✓' : '✕'}</span>${esc(verdict)}</div>\n"
+
+        html << '<div class="tiles">'
+        [['Tests', total, null], ['Passed', passed, 'passed'], ['Passed on retry', flaky, 'flaky'],
+         ['Failed', failed, 'failed'], ['Skipped', skipped, 'skipped'], ['Pass rate', "${passRate}%", null],
+         ['App bugs this run', runBugs.size(), null]].each { label, value, dot ->
+            html << "<div class=\"tile\"><div class=\"label\">${dot ? "<span class=\"dot ${dot}\"></span>" : ''}${label}</div>" +
+                    "<div class=\"value\">${value}</div></div>"
+        }
+        html << '</div>\n'
+
+        html << '<h2>Tests in run order</h2>\n<div class="card scroll"><table>\n'
+        html << '<tr><th class="num">#</th><th>Test</th><th>Result</th><th class="num">Attempts</th>' +
+                '<th class="num">Time</th><th>Why it did not pass</th></tr>\n'
+        rows.eachWithIndex { row, i ->
+            def why = new StringBuilder()
+            if (row.message) {
+                def firstLine = row.message.readLines().find { it.trim() } ?: ''
+                if (row.status == 'flaky') {
+                    why << "<p class=\"message\">Earlier attempt: ${esc(firstLine)}</p>"
+                } else {
+                    why << "<p class=\"message\">${esc(firstLine)}</p>"
+                }
+            }
+            if (row.appBug) {
+                why << '<span class="badge app-bug">⚠ Captello bug recorded</span>'
+            }
+            if (row.stack && row.status != 'passed') {
+                def lines = row.stack.readLines()
+                def shown = lines.take(40).join('\n') + (lines.size() > 40 ? "\n… ${lines.size() - 40} more lines" : '')
+                why << "<details><summary>Stack trace</summary><pre>${esc(shown)}</pre></details>"
+            }
+            if (row.screenshot) {
+                why << "<a class=\"thumb\" href=\"${row.screenshot}\"><img src=\"${row.screenshot}\" alt=\"Screen when ${esc(row.title)} failed\"></a>"
+            }
+            html << "<tr><td class=\"num\">${i + 1}</td>" +
+                    "<td><div class=\"test-name\">${esc(row.title)}</div><div class=\"test-class\">${esc(row.cls)} › ${esc(row.name)}</div></td>" +
+                    "<td><span class=\"badge ${row.status}\">${statusLabel[row.status]}</span></td>" +
+                    "<td class=\"num\">${row.attempts}</td><td class=\"num\">${duration(row.seconds as long)}</td>" +
+                    "<td>${why}</td></tr>\n"
+        }
+        html << '</table></div>\n'
+
+        html << '<h2>App bugs recorded during this run</h2>\n<div class="card">'
+        if (runBugs) {
+            html << '<div class="scroll"><table><tr><th>When</th><th>Bug</th><th>Test and step</th><th>App message</th><th>Evidence</th></tr>\n'
+            runBugs.each { b ->
+                def ev = new StringBuilder()
+                if (b.evidence.png) {
+                    ev << "<a class=\"thumb\" href=\"${b.evidence.png}\"><img src=\"${b.evidence.png}\" alt=\"Screen when ${esc(b.bug)} was shown\"></a>"
+                }
+                if (b.evidence.txt) {
+                    ev << "<div><a href=\"${b.evidence.txt}\">summary.txt</a></div>"
+                }
+                html << "<tr><td>${esc(b.when.atZoneSameInstant(zone).format(shortFmt))}</td><td>${esc(b.bug)}</td>" +
+                        "<td><div class=\"test-name\">${esc(b.test)}</div><div class=\"test-class\">${esc(b.step)}</div></td>" +
+                        "<td>${esc(b.message)}</td><td>${ev}</td></tr>\n"
+            }
+            html << '</table></div>'
+        } else {
+            html << '<div class="empty">None. The app showed no known bug during this run.</div>'
+        }
+        if (bugTotals) {
+            html << '<div class="empty">All time: ' + bugTotals.collect { name, t ->
+                "${esc(name)} ${t.count} time${t.count == 1 ? '' : 's'} since ${esc(t.first.format(DateTimeFormatter.ofPattern('d MMM yyyy')))}"
+            }.join('; ') + '. Full list in Test-Outputs/Bugs.</div>'
+        }
+        html << '</div>\n'
+
+        html << "<h2>Trend · last ${history.size()} run${history.size() == 1 ? '' : 's'}</h2>\n<div class=\"card\">"
+        html << "<div class=\"chart\">${chart}</div>"
+        html << '<div class="legend">' + [['passed', 'Passed'], ['flaky', 'Passed on retry'], ['failed', 'Failed'], ['skipped', 'Skipped']]
+                .collect { "<span><span class=\"dot ${it[0]}\"></span>${it[1]}</span>" }.join('') +
+                '<span>Hover a bar for its numbers</span></div>'
+        html << '<details class="empty"><summary>Show as a table</summary><div class="scroll"><table>' +
+                '<tr><th>Run</th><th>Started</th><th class="num">Passed</th><th class="num">On retry</th>' +
+                '<th class="num">Failed</th><th class="num">Skipped</th><th class="num">App bugs</th><th class="num">Duration</th></tr>'
+        history.reverse().each { run ->
+            html << "<tr><td>${run.build ? '#' + run.build : '–'}</td><td>${esc(at(run.start as long, shortFmt))}</td>" +
+                    "<td class=\"num\">${run.passed}</td><td class=\"num\">${run.flaky}</td><td class=\"num\">${run.failed}</td>" +
+                    "<td class=\"num\">${run.skipped}</td><td class=\"num\">${run.bugs}</td>" +
+                    "<td class=\"num\">${duration(run.seconds as long)}</td></tr>"
+        }
+        html << '</table></div></details></div>\n'
+
+        if (env) {
+            html << '<h2>Environment</h2>\n<div class="card"><dl class="env">'
+            env.each { k, v -> html << "<dt>${esc(k)}</dt><dd>${esc(v)}</dd>" }
+            html << '</dl></div>\n'
+        }
+
+        html << "<footer>Generated ${esc(at(System.currentTimeMillis(), timeFmt))} by ./gradlew testDashboard. " +
+                'Full step-by-step details, videos and page sources are in the Allure report.</footer>\n</main>\n</body>\n</html>\n'
+
+        new File(outDir, 'index.html').setText(html.toString(), 'UTF-8')
+        def summary = allGood
+                ? "${passed + flaky}/${total} passed${flaky ? " (${flaky} on retry)" : ''}"
+                : "${passed + flaky}/${total} passed, ${failed} failed${skipped ? ", ${skipped} skipped" : ''}"
+        if (runBugs) {
+            summary += ", ${runBugs.size()} app bug${runBugs.size() == 1 ? '' : 's'}"
+        }
+        new File(outDir, 'summary.txt').setText(summary, 'UTF-8')
+        logger.lifecycle("Test dashboard: ${summary} -> ${new File(outDir, 'index.html').toURI()}")
+    }
+}

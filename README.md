@@ -126,4 +126,3 @@ The repository includes a Bitbucket Pipeline for compilation and Android tests o
 - Use `.env.example` only for blank fields and safe defaults.
 - If a credential is accidentally committed, revoke or rotate it; deleting the file in a later commit does not remove it from Git history.
 
-
