@@ -116,9 +116,27 @@ gradle/dashboard.gradle        HTML test-dashboard generation
 Jenkinsfile                    Jenkins pipeline example
 ```
 
-## CI
+## CI with Jenkins and GitHub
 
-The repository includes a Bitbucket Pipeline for compilation and Android tests on a self-hosted runner, plus a Jenkins pipeline example. Configure test credentials as secured CI variables/credentials and provide a runner with the required SDK, Appium setup, and device. Do not add secrets to pipeline files.
+Jenkins builds this repository from GitHub on each push and also runs a weekday nightly build. The pipeline compiles the test code, checks the Android device is ready, runs the selected TestNG suite, and publishes JUnit results, Allure, the HTML dashboard, and failure evidence.
+
+### Jenkins setup
+
+1. Install Jenkins plugins: Git, GitHub, GitHub Branch Source, Pipeline, Credentials Binding, JUnit, Allure, and HTML Publisher.
+2. Configure a Windows agent with the label `android`, Java 21, Android SDK/ADB, Node.js, Appium 2, the UiAutomator2 driver, and an available emulator or connected device. Install the Captello app on that device, or adapt the pipeline to provide an app build.
+3. Create a Multibranch Pipeline job pointed at `https://github.com/AbdelrahmanAkl/Captello-Mobile-Automation`. Set the GitHub checkout credential if the repository requires authentication and use the repository-root `Jenkinsfile`.
+4. Add a GitHub webhook at `https://<your-jenkins-host>/github-webhook/` with **Push events** enabled. The Jenkins host must be reachable by GitHub. The `githubPush()` trigger in the Jenkinsfile starts builds for pushes; the cron trigger also runs Monday through Friday.
+5. Add Jenkins **Secret text** credentials with IDs `APP_USERNAME`, `APP_PASSWORD`, `MMP_USERNAME`, `MMP_PASSWORD`, and `MMP_WEB_TOKEN`. The pipeline binds them to environment variables; do not place credential values in GitHub or the Jenkinsfile.
+
+The `android` agent must have a booted device named `emulator-5554`, or update `ANDROID_DEVICE_NAME` in the Jenkinsfile. Run the app-only API probe suite locally when no device is available.
+
+### Build parameters
+
+- `TEST_CLASS`: optional fully qualified TestNG class; blank runs the configured suite.
+- `RETRY_COUNT`: retry attempts from 0 to 5.
+- `FAIL_FAST`: stop at the first failure.
+
+The pipeline validates these inputs before invoking Gradle. Test results and reports are attached to each Jenkins build.
 
 ## Security
 
